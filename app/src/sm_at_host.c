@@ -1545,6 +1545,11 @@ void urc_send_to(struct modem_pipe *pipe, const char *fmt, ...)
 	struct sm_at_host_ctx *ctx = sm_at_host_get_ctx_from(pipe);
 	va_list arg_ptr;
 
+	if (!ctx) {
+		LOG_WRN("URC destination unavailable");
+		return;
+	}
+
 	va_start(arg_ptr, fmt);
 	rsp_send_internal(ctx, true, fmt, arg_ptr);
 	va_end(arg_ptr);

@@ -417,6 +417,19 @@ static void workq_block_fn(struct k_work *work)
 
 static K_WORK_DEFINE(workq_block, workq_block_fn);
 
+void test_pipe_specific_urc_does_not_fall_back_to_default(void)
+{
+	struct modem_pipe unattached_pipe;
+
+	modem_pipe_init(&unattached_pipe, &unattached_pipe, &test_pipe_api);
+	clear_captured_response();
+	urc_send_to(NULL, "\r\nwrong null destination\r\n");
+	urc_send_to(&unattached_pipe, "\r\nwrong pipe destination\r\n");
+	urc_send("\r\ndefault destination\r\n");
+	k_sleep(K_MSEC(10));
+	TEST_ASSERT_EQUAL_STRING("\r\ndefault destination\r\n", get_captured_response());
+}
+
 /*
  * Test: a pipe that is opened while sm_work_q is busy gets its AT host, even if URCs are sent
  * meanwhile. Each URC notifies the AT host. The notifications used to share a queue of ten
