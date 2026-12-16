@@ -34,6 +34,9 @@
 
 /** @brief Access point information from a Wi-Fi scan. */
 struct wifi_scan_result {
+	uint8_t ssid[33];
+	uint8_t ssid_length;
+	uint8_t channel;
 	uint8_t mac[WIFI_MAC_ADDR_LEN];
 	uint8_t mac_length;
 	int8_t rssi;

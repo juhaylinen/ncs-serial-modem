@@ -85,6 +85,9 @@ typedef void (*coap_client_response_cb_t)(const struct coap_client_response_data
 #ifndef NRF_CLOUD_LOCATION_WIFI_OMIT_RSSI
 #define NRF_CLOUD_LOCATION_WIFI_OMIT_RSSI   (INT8_MAX)
 #endif
+#ifndef NRF_CLOUD_LOCATION_WIFI_OMIT_CHAN
+#define NRF_CLOUD_LOCATION_WIFI_OMIT_CHAN 0
+#endif
 
 /* ----------------------------------------------------------------------
  * nRF Cloud CoAP location request – matches struct nrf_cloud_coap_location_request

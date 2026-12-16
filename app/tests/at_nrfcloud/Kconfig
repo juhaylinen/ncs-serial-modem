@@ -64,6 +64,9 @@ config SM_CMUX_CHANNEL_COUNT
 config SM_NRF_CLOUD_LOCATION
 	bool "nRF Cloud Location support"
 
+config SM_WIFI_SCAN
+	bool "Modem Wi-Fi scanning support"
+
 # NRF_CLOUD_SEC_TAG is normally provided by nrf/subsys/net/lib/nrf_cloud/Kconfig,
 # which is not sourced in the test build. Redeclare it here with the same default.
 config NRF_CLOUD_SEC_TAG

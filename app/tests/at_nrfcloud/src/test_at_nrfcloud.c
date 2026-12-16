@@ -47,6 +47,9 @@
 #include "sm_at_nrfcloud.h"
 #include "sm_settings.h"
 #include "uart_stub.h"
+#if defined(CONFIG_SM_WIFI_SCAN)
+#include "sm_wifi_scan.h"
+#endif
 
 /* CMock-generated mocks */
 #include "cmock_nrf_modem_at.h"
@@ -63,6 +66,90 @@ extern int handle_at_nrf_cloud(enum at_parser_cmd_type cmd_type, struct at_parse
 
 static K_SEM_DEFINE(conn_work_entered, 0, 1);
 static K_SEM_DEFINE(conn_work_release, 0, 1);
+
+#if defined(CONFIG_SM_WIFI_SCAN)
+extern struct k_work_q sm_work_q;
+
+static K_SEM_DEFINE(wifi_scan_started, 0, 1);
+static K_SEM_DEFINE(location_called, 0, 1);
+static struct nrf_modem_wifi_scan_start_params wifi_scan_params;
+static struct sm_wifi_scan_ap *wifi_scan_buffer;
+static size_t wifi_scan_capacity;
+static sm_wifi_scan_done_cb_t wifi_scan_callback;
+static void *wifi_scan_context;
+static int wifi_scan_start_error;
+static bool wifi_scan_finish_inline;
+static int wifi_completion_status;
+static size_t wifi_completion_count;
+static bool wifi_completion_truncated;
+static struct wifi_scan_result location_aps[20];
+static size_t location_ap_count;
+static bool location_has_wifi;
+static bool location_has_cell;
+
+int sm_wifi_scan_start(const struct nrf_modem_wifi_scan_start_params *params,
+		       struct sm_wifi_scan_ap *aps, size_t capacity,
+		       sm_wifi_scan_done_cb_t callback, void *context)
+{
+	wifi_scan_params = *params;
+	wifi_scan_buffer = aps;
+	wifi_scan_capacity = capacity;
+	wifi_scan_callback = callback;
+	wifi_scan_context = context;
+	k_sem_give(&wifi_scan_started);
+	if (!wifi_scan_start_error && wifi_scan_finish_inline) {
+		callback(wifi_completion_status, wifi_completion_count, false, context);
+	}
+	return wifi_scan_start_error;
+}
+
+static void wifi_complete_work_fn(struct k_work *work)
+{
+	ARG_UNUSED(work);
+	wifi_scan_callback(wifi_completion_status, wifi_completion_count, wifi_completion_truncated,
+			   wifi_scan_context);
+}
+K_WORK_DEFINE(wifi_complete_work, wifi_complete_work_fn);
+
+static void complete_wifi_scan(int status, size_t count)
+{
+	struct k_work_sync sync;
+
+	TEST_ASSERT_TRUE(count <= wifi_scan_capacity);
+	wifi_completion_status = status;
+	wifi_completion_count = count;
+	TEST_ASSERT_TRUE(k_work_submit_to_queue(&sm_work_q, &wifi_complete_work) >= 0);
+	k_work_flush(&wifi_complete_work, &sync);
+}
+
+static int capture_location_request(struct nrf_cloud_coap_location_request const *const request,
+				    struct nrf_cloud_location_result *const location, int calls)
+{
+	ARG_UNUSED(calls);
+	location_has_cell = request->cell_info != NULL;
+	location_has_wifi = request->wifi_info != NULL;
+	location_ap_count = location_has_wifi ? request->wifi_info->cnt : 0;
+	if (location_has_wifi && location_ap_count <= ARRAY_SIZE(location_aps)) {
+		memcpy(location_aps, request->wifi_info->ap_info,
+		       location_ap_count * sizeof(location_aps[0]));
+	}
+	location->type = LOCATION_TYPE_WIFI;
+	location->lat = 60.1699;
+	location->lon = 24.9384;
+	location->unc = 50;
+	k_sem_give(&location_called);
+	return 0;
+}
+
+static void set_scan_ap(size_t index, uint8_t mac, int16_t rssi, uint8_t channel, const char *ssid)
+{
+	wifi_scan_buffer[index].mac_address[0] = mac;
+	wifi_scan_buffer[index].mac_address[5] = index + 1;
+	wifi_scan_buffer[index].rssi = rssi;
+	wifi_scan_buffer[index].channel = channel;
+	strncpy(wifi_scan_buffer[index].ssid, ssid, sizeof(wifi_scan_buffer[index].ssid) - 1);
+}
+#endif
 
 /* ---------------------------------------------------------------------------
  * Externals provided by the stub / helper files
@@ -153,6 +240,20 @@ void setUp(void)
 	test_fault_settings_reset();
 	strcpy(test_at_nrfcloud_ncellmeas_resp, "\r\nOK\r\n");
 	test_at_nrfcloud_ncellmeas_resp_ret = 0;
+#if defined(CONFIG_SM_WIFI_SCAN)
+	k_sem_reset(&wifi_scan_started);
+	k_sem_reset(&location_called);
+	wifi_scan_buffer = NULL;
+	wifi_scan_callback = NULL;
+	wifi_scan_start_error = 0;
+	wifi_scan_finish_inline = false;
+	wifi_completion_status = 0;
+	wifi_completion_count = 0;
+	wifi_completion_truncated = false;
+	location_ap_count = 0;
+	location_has_wifi = false;
+	location_has_cell = false;
+#endif
 }
 
 void tearDown(void)
@@ -569,7 +670,7 @@ void test_xnrfcloudpos_wifi_pos_invalid(void)
 	helper_xnrfcloud_connect_ok();
 	clear_captured_response();
 
-	send_at_command("AT#XNRFCLOUDPOS=0,2\r\n");
+	send_at_command("AT#XNRFCLOUDPOS=0,21\r\n");
 	resp = get_captured_response();
 	TEST_ASSERT_NOT_NULL(strstr(resp, "ERROR"));
 
@@ -640,6 +741,203 @@ void test_xnrfcloudpos_wifi_invalid_mac(void)
 
 	clear_captured_response();
 	helper_xnrfcloud_disconnect_ok();
+}
+
+void test_xnrfcloudpos_auto_wifi_only(void)
+{
+#if defined(CONFIG_SM_WIFI_SCAN)
+	helper_xnrfcloud_connect_ok();
+	clear_captured_response();
+	__cmock_nrf_cloud_coap_location_get_Stub(capture_location_request);
+	send_at_command("AT#XNRFCLOUDPOS=0,4\r\n");
+	TEST_ASSERT_EQUAL_INT(0, k_sem_take(&wifi_scan_started, K_SECONDS(2)));
+	TEST_ASSERT_EQUAL_UINT16(NRF_MODEM_WIFI_SCAN_WIFI_ALL_CHANNELS,
+				 wifi_scan_params.channels_bitmap);
+	TEST_ASSERT_EQUAL_UINT16(0, wifi_scan_params.scan_time_desired_ms);
+	TEST_ASSERT_EQUAL_UINT32(NRF_MODEM_WIFI_SCAN_ACTIONS_IGNORE_LOCAL_ADDR,
+				 wifi_scan_params.actions);
+	TEST_ASSERT_EQUAL_UINT(4, wifi_scan_params.ap_max_count);
+	TEST_ASSERT_EQUAL_UINT(4, wifi_scan_capacity);
+	TEST_ASSERT_EQUAL_INT(-EBUSY, sm_at_nrfcloud_ncellmeas_start(1, false, NULL, NULL));
+	set_scan_ap(0, 0x10, -62, 6, "Cafe");
+	set_scan_ap(1, 0x24, 0, 11, "Other");
+	set_scan_ap(2, 0x02, -50, 1, "Local");
+	wifi_scan_buffer[3] = wifi_scan_buffer[0];
+	complete_wifi_scan(0, 4);
+	TEST_ASSERT_EQUAL_INT(0, k_sem_take(&location_called, K_SECONDS(2)));
+	TEST_ASSERT_FALSE(location_has_cell);
+	TEST_ASSERT_TRUE(location_has_wifi);
+	TEST_ASSERT_EQUAL_UINT(2, location_ap_count);
+	TEST_ASSERT_EQUAL_HEX8(0x10, location_aps[0].mac[0]);
+	TEST_ASSERT_EQUAL_UINT(6, location_aps[0].mac_length);
+	TEST_ASSERT_EQUAL_INT(-62, location_aps[0].rssi);
+	TEST_ASSERT_EQUAL_UINT(6, location_aps[0].channel);
+	TEST_ASSERT_EQUAL_UINT(4, location_aps[0].ssid_length);
+	TEST_ASSERT_EQUAL_MEMORY("Cafe", location_aps[0].ssid, 4);
+	TEST_ASSERT_EQUAL_INT(NRF_CLOUD_LOCATION_WIFI_OMIT_RSSI, location_aps[1].rssi);
+	k_sleep(K_MSEC(10));
+	resp = get_captured_response();
+	TEST_ASSERT_NOT_NULL(strstr(resp, "#XNRFCLOUDPOS: 0,2,"));
+	TEST_ASSERT_NULL(strstr(resp, "#XWIFIAP:"));
+	__cmock_nrf_cloud_coap_location_get_Stub(NULL);
+	clear_captured_response();
+	helper_xnrfcloud_disconnect_ok();
+#else
+	TEST_IGNORE_MESSAGE("Wi-Fi scanning disabled");
+#endif
+}
+
+void test_xnrfcloudpos_auto_partial_wifi_and_cell(void)
+{
+#if defined(CONFIG_SM_WIFI_SCAN)
+	helper_xnrfcloud_connect_ok();
+	clear_captured_response();
+	__cmock_nrf_cloud_coap_location_get_Stub(capture_location_request);
+	send_at_command("AT#XNRFCLOUDPOS=1,2\r\n");
+	TEST_ASSERT_EQUAL_INT(0, k_sem_take(&wifi_scan_started, K_SECONDS(2)));
+	set_scan_ap(0, 0x10, -50, 1, "first");
+	set_scan_ap(1, 0x24, -70, 6, "second");
+	complete_wifi_scan(NRF_MODEM_WIFI_SCAN_STATUS_TIMEOUT, 2);
+	k_sleep(K_MSEC(10));
+	TEST_ASSERT_NOT_EQUAL(0, k_sem_take(&location_called, K_NO_WAIT));
+	at_monitor_dispatch(ncellmeas_resp_no_neighbors);
+	TEST_ASSERT_EQUAL_INT(0, k_sem_take(&location_called, K_SECONDS(2)));
+	TEST_ASSERT_TRUE(location_has_cell);
+	TEST_ASSERT_TRUE(location_has_wifi);
+	TEST_ASSERT_EQUAL_UINT(2, location_ap_count);
+	k_sleep(K_MSEC(10));
+	__cmock_nrf_cloud_coap_location_get_Stub(NULL);
+	clear_captured_response();
+	helper_xnrfcloud_disconnect_ok();
+#else
+	TEST_IGNORE_MESSAGE("Wi-Fi scanning disabled");
+#endif
+}
+
+void test_xnrfcloudpos_auto_insufficient_wifi_falls_back_to_cell(void)
+{
+#if defined(CONFIG_SM_WIFI_SCAN)
+	helper_xnrfcloud_connect_ok();
+	clear_captured_response();
+	__cmock_nrf_cloud_coap_location_get_Stub(capture_location_request);
+	send_at_command("AT#XNRFCLOUDPOS=1,2\r\n");
+	TEST_ASSERT_EQUAL_INT(0, k_sem_take(&wifi_scan_started, K_SECONDS(2)));
+	set_scan_ap(0, 0x10, -50, 1, "first");
+	complete_wifi_scan(0, 1);
+	k_sleep(K_MSEC(10));
+	at_monitor_dispatch(ncellmeas_resp_no_neighbors);
+	TEST_ASSERT_EQUAL_INT(0, k_sem_take(&location_called, K_SECONDS(2)));
+	TEST_ASSERT_TRUE(location_has_cell);
+	TEST_ASSERT_FALSE(location_has_wifi);
+	k_sleep(K_MSEC(10));
+	__cmock_nrf_cloud_coap_location_get_Stub(NULL);
+	clear_captured_response();
+	helper_xnrfcloud_disconnect_ok();
+#else
+	TEST_IGNORE_MESSAGE("Wi-Fi scanning disabled");
+#endif
+}
+
+void test_xnrfcloudpos_auto_wifi_survives_cell_failure(void)
+{
+#if defined(CONFIG_SM_WIFI_SCAN)
+	helper_xnrfcloud_connect_ok();
+	clear_captured_response();
+	__cmock_nrf_cloud_coap_location_get_Stub(capture_location_request);
+	send_at_command("AT#XNRFCLOUDPOS=1,2\r\n");
+	TEST_ASSERT_EQUAL_INT(0, k_sem_take(&wifi_scan_started, K_SECONDS(2)));
+	set_scan_ap(0, 0x10, -50, 1, "first");
+	set_scan_ap(1, 0x24, -70, 6, "second");
+	complete_wifi_scan(0, 2);
+	k_sleep(K_MSEC(10));
+	at_monitor_dispatch("%NCELLMEAS:1\r\n");
+	TEST_ASSERT_EQUAL_INT(0, k_sem_take(&location_called, K_SECONDS(2)));
+	TEST_ASSERT_FALSE(location_has_cell);
+	TEST_ASSERT_TRUE(location_has_wifi);
+	TEST_ASSERT_EQUAL_UINT(2, location_ap_count);
+	k_sleep(K_MSEC(10));
+	__cmock_nrf_cloud_coap_location_get_Stub(NULL);
+	clear_captured_response();
+	helper_xnrfcloud_disconnect_ok();
+#else
+	TEST_IGNORE_MESSAGE("Wi-Fi scanning disabled");
+#endif
+}
+
+void test_xnrfcloudpos_auto_start_failure_falls_back_to_cell(void)
+{
+#if defined(CONFIG_SM_WIFI_SCAN)
+	helper_xnrfcloud_connect_ok();
+	clear_captured_response();
+	wifi_scan_start_error = -EBUSY;
+	__cmock_nrf_cloud_coap_location_get_Stub(capture_location_request);
+	send_at_command("AT#XNRFCLOUDPOS=1,2\r\n");
+	TEST_ASSERT_EQUAL_INT(0, k_sem_take(&wifi_scan_started, K_SECONDS(2)));
+	k_sleep(K_MSEC(10));
+	at_monitor_dispatch(ncellmeas_resp_no_neighbors);
+	TEST_ASSERT_EQUAL_INT(0, k_sem_take(&location_called, K_SECONDS(2)));
+	TEST_ASSERT_TRUE(location_has_cell);
+	TEST_ASSERT_FALSE(location_has_wifi);
+	k_sleep(K_MSEC(10));
+	__cmock_nrf_cloud_coap_location_get_Stub(NULL);
+	clear_captured_response();
+	helper_xnrfcloud_disconnect_ok();
+#else
+	TEST_IGNORE_MESSAGE("Wi-Fi scanning disabled");
+#endif
+}
+
+void test_xnrfcloudpos_auto_wifi_failure_without_cell(void)
+{
+#if defined(CONFIG_SM_WIFI_SCAN)
+	helper_xnrfcloud_connect_ok();
+	clear_captured_response();
+	send_at_command("AT#XNRFCLOUDPOS=0,2\r\n");
+	TEST_ASSERT_EQUAL_INT(0, k_sem_take(&wifi_scan_started, K_SECONDS(2)));
+	complete_wifi_scan(NRF_MODEM_WIFI_SCAN_STATUS_TIMEOUT, 0);
+	k_sleep(K_MSEC(10));
+	TEST_ASSERT_NOT_NULL(strstr(get_captured_response(), "#XNRFCLOUDPOS: -1\r\n"));
+	clear_captured_response();
+	helper_xnrfcloud_disconnect_ok();
+#else
+	TEST_IGNORE_MESSAGE("Wi-Fi scanning disabled");
+#endif
+}
+
+void test_xnrfcloudpos_auto_inline_completion_and_extra_parameters(void)
+{
+#if defined(CONFIG_SM_WIFI_SCAN)
+	helper_xnrfcloud_connect_ok();
+	clear_captured_response();
+	uart_stub_tx_done_drain();
+	send_at_command("AT#XNRFCLOUDPOS=0,2,\"10:00:00:00:00:01\"\r\n");
+	TEST_ASSERT_NOT_NULL(strstr(get_captured_response(), "ERROR"));
+	clear_captured_response();
+	uart_stub_tx_done_drain();
+	wifi_scan_finish_inline = true;
+	send_at_command("AT#XNRFCLOUDPOS=0,2\r\n");
+	TEST_ASSERT_EQUAL_INT(0, k_sem_take(&wifi_scan_started, K_SECONDS(2)));
+	k_sleep(K_MSEC(10));
+	TEST_ASSERT_NOT_NULL(strstr(get_captured_response(), "#XNRFCLOUDPOS: -1\r\n"));
+	clear_captured_response();
+	helper_xnrfcloud_disconnect_ok();
+#else
+	TEST_IGNORE_MESSAGE("Wi-Fi scanning disabled");
+#endif
+}
+
+void test_xnrfcloudpos_auto_wifi_not_supported(void)
+{
+#if !defined(CONFIG_SM_WIFI_SCAN)
+	helper_xnrfcloud_connect_ok();
+	clear_captured_response();
+	send_at_command("AT#XNRFCLOUDPOS=0,2\r\n");
+	TEST_ASSERT_NOT_NULL(strstr(get_captured_response(), "ERROR"));
+	clear_captured_response();
+	helper_xnrfcloud_disconnect_ok();
+#else
+	TEST_IGNORE_MESSAGE("Wi-Fi scanning enabled");
+#endif
 }
 
 /*

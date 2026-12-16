@@ -5,3 +5,11 @@ tests:
       - native_sim
     integration_platforms:
       - native_sim
+  serial_modem.unit_test.at_nrfcloud.no_wifi_scan:
+    sysbuild: true
+    platform_allow:
+      - native_sim
+    integration_platforms:
+      - native_sim
+    extra_configs:
+      - CONFIG_SM_WIFI_SCAN=n

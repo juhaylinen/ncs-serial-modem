@@ -270,6 +270,14 @@ The parameters and their defined values are the following:
      The access points must be given as additional parameters to the command.
      The minimum number of access points to provide is two (``NRF_CLOUD_LOCATION_WIFI_AP_CNT_MIN``), and the maximum is limited by the maximum size of the AT command, which is 8190 bytes, including the terminator character.
 
+   .. only:: not nrf91m1
+
+      * ``2`` to ``20`` - Scan for up to this number of Wi-Fi access points on the nRF9251 (see :ref:`SM_AT_WIFI`).
+        This option requires :kconfig:option:`CONFIG_SM_WIFI_SCAN` and accepts no additional access point parameters.
+        Wi-Fi scanning must be active, for example with ``AT+CFUN=1``, or with ``AT+CFUN=51`` to activate only Wi-Fi scanning.
+        The scan runs before cellular measurements.
+        If fewer than two usable access points are found, the request uses only cellular information if it was requested, or fails otherwise.
+
 <MAC x>
    String.
    The MAC address of a Wi-Fi access point.

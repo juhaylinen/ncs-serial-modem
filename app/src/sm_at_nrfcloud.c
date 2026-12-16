@@ -16,6 +16,9 @@
 #include "sm_util.h"
 #include "sm_at_host.h"
 #include "sm_at_nrfcloud.h"
+#if defined(CONFIG_SM_WIFI_SCAN) && defined(CONFIG_SM_NRF_CLOUD_LOCATION)
+#include "sm_wifi_scan.h"
+#endif
 #if defined(CONFIG_MEMFAULT_SYSTEM_TIME_SOURCE_DATETIME)
 #include <memfault/ports/ncs/date_time_callback.h>
 #endif /* CONFIG_MEMFAULT_SYSTEM_TIME_SOURCE_DATETIME */
@@ -105,6 +108,16 @@ static struct lte_lc_cells_info *nrfcloud_cell_data;
 
 /* nRF Cloud location request Wi-Fi data. */
 static struct wifi_scan_info nrfcloud_wifi_data;
+
+#if defined(CONFIG_SM_WIFI_SCAN)
+static struct sm_wifi_scan_ap *nrfcloud_scan_aps;
+static uint8_t nrfcloud_scan_max_aps;
+
+static void nrfcloud_wifi_scan_work_fn(struct k_work *work);
+static void nrfcloud_wifi_continue_work_fn(struct k_work *work);
+K_WORK_DEFINE(nrfcloud_wifi_scan_work, nrfcloud_wifi_scan_work_fn);
+K_WORK_DEFINE(nrfcloud_wifi_continue_work, nrfcloud_wifi_continue_work_fn);
+#endif
 
 #endif /* CONFIG_SM_NRF_CLOUD_LOCATION */
 
@@ -402,26 +415,35 @@ STATIC int handle_at_nrf_cloud_pos(enum at_parser_cmd_type cmd_type,
 		return err;
 	}
 
-	if (cell_count > 15 || wifi_pos > 1) {
+	if (cell_count > 15) {
 		return -EINVAL;
 	}
+
+#if defined(CONFIG_SM_WIFI_SCAN)
+	if (wifi_pos > SM_WIFI_SCAN_MAX_APS) {
+		return -EINVAL;
+	}
+#else
+	if (wifi_pos > 1) {
+		return -ENOTSUP;
+	}
+#endif
 
 	if (!cell_count && !wifi_pos) {
 		LOG_ERR("Cellular or Wi-Fi info required");
 		return -EINVAL;
 	}
 
-	if (!wifi_pos && param_count > WIFI_APS_BEGIN_IDX) {
-		/* No Wi-Fi AP allowed if no Wi-Fi positioning. */
+	if (wifi_pos != 1 && param_count > WIFI_APS_BEGIN_IDX) {
 		return -E2BIG;
 	}
 
-	if (wifi_pos && param_count < WIFI_APS_BEGIN_IDX + 1) {
+	if (wifi_pos == 1 && param_count < WIFI_APS_BEGIN_IDX + 1) {
 		/* Wi-Fi AP required if Wi-Fi positioning. */
 		return -ENOENT;
 	}
 
-	if (wifi_pos) {
+	if (wifi_pos == 1) {
 		nrfcloud_wifi_data.ap_info = malloc(
 			sizeof(*nrfcloud_wifi_data.ap_info) * (param_count - WIFI_APS_BEGIN_IDX));
 		if (!nrfcloud_wifi_data.ap_info) {
@@ -488,14 +510,46 @@ STATIC int handle_at_nrf_cloud_pos(enum at_parser_cmd_type cmd_type,
 		}
 		if (err) {
 			free(nrfcloud_wifi_data.ap_info);
+			nrfcloud_wifi_data.ap_info = NULL;
 			return err;
 		}
 	}
 
+#if defined(CONFIG_SM_WIFI_SCAN)
+	if (wifi_pos > 1) {
+		nrfcloud_scan_aps = calloc(wifi_pos, sizeof(*nrfcloud_scan_aps));
+		if (!nrfcloud_scan_aps) {
+			return -ENOMEM;
+		}
+		nrfcloud_wifi_data.ap_info = calloc(wifi_pos, sizeof(*nrfcloud_wifi_data.ap_info));
+		if (!nrfcloud_wifi_data.ap_info) {
+			free(nrfcloud_scan_aps);
+			nrfcloud_scan_aps = NULL;
+			return -ENOMEM;
+		}
+		nrfcloud_wifi_data.cnt = 0;
+		nrfcloud_scan_max_aps = wifi_pos;
+	}
+#endif
 	nrfcloud_cell_count = cell_count;
-	nrfcloud_wifi_pos = wifi_pos;
+	nrfcloud_wifi_pos = wifi_pos != 0;
 
 	nrfcloud_sending_loc_req = true;
+#if defined(CONFIG_SM_WIFI_SCAN)
+	if (wifi_pos > 1) {
+		err = k_work_submit_to_queue(&sm_work_q, &nrfcloud_wifi_scan_work);
+		if (err < 0) {
+			LOG_ERR("Wi-Fi scan work submission failed: %d", err);
+			free(nrfcloud_scan_aps);
+			nrfcloud_scan_aps = NULL;
+			free(nrfcloud_wifi_data.ap_info);
+			nrfcloud_wifi_data.ap_info = NULL;
+			nrfcloud_sending_loc_req = false;
+			return err;
+		}
+		return 0;
+	}
+#endif
 	if (cell_count >= 1) {
 		/* To workqueue to be able to send OK response */
 		k_work_submit_to_queue(&sm_work_q, &sm_at_nrfcloud_ncellmeas_work);
@@ -658,6 +712,11 @@ int sm_at_nrfcloud_ncellmeas_start(uint8_t cell_count, bool send_loc_req,
 {
 	int err;
 	struct lte_lc_cells_info *cell_data;
+
+	if (!send_loc_req && nrfcloud_sending_loc_req) {
+		LOG_WRN("Cell measurement unavailable during location request");
+		return -EBUSY;
+	}
 
 	/* Allocate main cell data structure.
 	 * Neighbor/GCI cells are only allocated when they are found.
@@ -823,6 +882,110 @@ static void ncellmeas_timeout_work_fn(struct k_work *work)
 	LOG_WRN("NCELLMEAS timeout");
 	ncellmeas_complete();
 }
+
+#if defined(CONFIG_SM_WIFI_SCAN)
+static void nrfcloud_wifi_scan_done(int status, size_t count, bool truncated, void *context)
+{
+	static const uint8_t zero_mac[WIFI_MAC_ADDR_LEN];
+	int err;
+
+	ARG_UNUSED(context);
+
+	if (status) {
+		LOG_WRN("Wi-Fi scan completed with status %d", status);
+	}
+	if (truncated) {
+		LOG_WRN("Wi-Fi scan results truncated");
+	}
+	for (size_t i = 0; i < count; i++) {
+		const struct sm_wifi_scan_ap *src = &nrfcloud_scan_aps[i];
+		struct wifi_scan_result *dst;
+		bool duplicate = false;
+		size_t ssid_len;
+
+		if ((src->mac_address[0] & 0x03) != 0 ||
+		    memcmp(src->mac_address, zero_mac, sizeof(zero_mac)) == 0) {
+			continue;
+		}
+		for (size_t j = 0; j < nrfcloud_wifi_data.cnt; j++) {
+			if (memcmp(src->mac_address, nrfcloud_wifi_data.ap_info[j].mac,
+				   WIFI_MAC_ADDR_LEN) == 0) {
+				duplicate = true;
+				break;
+			}
+		}
+		if (duplicate) {
+			continue;
+		}
+		dst = &nrfcloud_wifi_data.ap_info[nrfcloud_wifi_data.cnt++];
+		memcpy(dst->mac, src->mac_address, WIFI_MAC_ADDR_LEN);
+		dst->mac_length = WIFI_MAC_ADDR_LEN;
+		dst->rssi = src->rssi < 0 && src->rssi >= INT8_MIN
+				    ? src->rssi
+				    : NRF_CLOUD_LOCATION_WIFI_OMIT_RSSI;
+		dst->channel = src->channel >= 1 && src->channel <= 14
+				       ? src->channel
+				       : NRF_CLOUD_LOCATION_WIFI_OMIT_CHAN;
+		ssid_len = MIN(strlen(src->ssid), sizeof(dst->ssid) - 1);
+		memcpy(dst->ssid, src->ssid, ssid_len);
+		dst->ssid_length = ssid_len;
+	}
+
+	err = k_work_submit_to_queue(&sm_work_q, &nrfcloud_wifi_continue_work);
+	/* Cannot fail: sm_work_q is never stopped or drained, and the work is never canceled. */
+	__ASSERT(err >= 0, "Wi-Fi scan continuation submission failed: %d", err);
+	ARG_UNUSED(err);
+}
+
+static void nrfcloud_wifi_continue_work_fn(struct k_work *work)
+{
+	int err;
+
+	ARG_UNUSED(work);
+
+	free(nrfcloud_scan_aps);
+	nrfcloud_scan_aps = NULL;
+	if (nrfcloud_wifi_data.cnt < NRF_CLOUD_LOCATION_WIFI_AP_CNT_MIN) {
+		LOG_WRN("Insufficient Wi-Fi access points: %u", nrfcloud_wifi_data.cnt);
+		free(nrfcloud_wifi_data.ap_info);
+		nrfcloud_wifi_data.ap_info = NULL;
+		nrfcloud_wifi_pos = false;
+	}
+	if (nrfcloud_cell_count) {
+		sm_at_nrfcloud_ncellmeas_start(nrfcloud_cell_count, true, NULL, NULL);
+		return;
+	}
+	if (nrfcloud_wifi_pos) {
+		err = sm_k_work_submit_blocking(&nrfcloud_loc_req_work);
+		if (err >= 0) {
+			return;
+		}
+		LOG_ERR("Location request submission failed: %d", err);
+		free(nrfcloud_wifi_data.ap_info);
+		nrfcloud_wifi_data.ap_info = NULL;
+	}
+	urc_send_to(nrfcloud_pipe, "\r\n#XNRFCLOUDPOS: -1\r\n");
+	nrfcloud_sending_loc_req = false;
+}
+
+static void nrfcloud_wifi_scan_work_fn(struct k_work *work)
+{
+	struct nrf_modem_wifi_scan_start_params params = {
+		.actions = NRF_MODEM_WIFI_SCAN_ACTIONS_IGNORE_LOCAL_ADDR,
+		.channels_bitmap = NRF_MODEM_WIFI_SCAN_WIFI_ALL_CHANNELS,
+		.ap_max_count = nrfcloud_scan_max_aps,
+	};
+	int err;
+
+	ARG_UNUSED(work);
+	err = sm_wifi_scan_start(&params, nrfcloud_scan_aps, nrfcloud_scan_max_aps,
+				 nrfcloud_wifi_scan_done, NULL);
+	if (err) {
+		LOG_WRN("Wi-Fi scan start failed: %d", err);
+		nrfcloud_wifi_continue_work_fn(NULL);
+	}
+}
+#endif
 
 static void sm_at_nrfcloud_ncellmeas_work_fn(struct k_work *work)
 {
